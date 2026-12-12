@@ -1,0 +1,340 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { ArrowLeft, CheckCheck, ChevronDown, ChevronUp, Megaphone, RefreshCw, RotateCcw } from 'lucide-react-native';
+import { useAuth } from '@/context/AuthContext';
+import { Link, Navigate, useNavigate } from '@/lib/router';
+import { usePullToRefresh } from '@/ScrollToTop';
+import { Alert, Badge, PageSpinner } from '@/components/Ui';
+import OfficialJoin from '@/components/OfficialJoin';
+import { Btn, Panel, rgba, surface, tint } from '@/components/LiquidKit';
+import { homeApi, msg } from '@/api/home';
+import { resolveActiveSetup } from '@/api/endpoints';
+import { officialApi } from '@/api/official';
+import { useThemeTokens } from '@/styles/darkTheme';
+
+const ROUTES = { home: '/', setup: '/onboarding/setup', login: '/login' };
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const humanize = (k) => {
+  const t = String(k).replace(/([A-Z])/g, ' $1').replace(/[_-]/g, ' ').trim().toLowerCase();
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+const itemLabel = (x) => (typeof x === 'string' ? x : x?.name ?? x?.title ?? x?.label ?? x?.summary ?? x?.subjectName ?? '');
+const when = (v) => {
+  const d = v ? new Date(v) : null;
+  return d && !Number.isNaN(d.getTime()) ? `${d.getDate()} ${MONTHS[d.getMonth()]}` : '';
+};
+const titleOf = (s) =>
+  [s.semesterLabel, [s.branch, s.section].filter(Boolean).join('-')].filter(Boolean).join(' ') +
+  (s.academicYear ? `, ${s.academicYear}` : '');
+const updateText = (u) =>
+  typeof u.summary === 'string' && u.summary ? u.summary : u.summary?.text || `A ${u.targetKind || 'schedule item'} was ${u.change || 'updated'}.`;
+const changeTone = { added: 'green', updated: 'brand', withdrawn: 'red', conflict: 'amber' };
+const idOf = (x) => x?._id ?? x?.id;
+const isGone = (u) => u.status === 'dismissed' || u.status === 'superseded';
+const TABS = [
+  ['all', 'All', (u) => !isGone(u), 'No updates yet. Changes from your CR will appear here.'],
+  ['pending', 'Needs you', (u) => u.status === 'pending', 'Nothing is waiting for you.'],
+  ['archived', 'Dismissed', isGone, 'No dismissed updates.'],
+];
+
+const UpdateRow = ({ u, run, busy, setupId, confirm, setConfirm }) => {
+  const { colors, dark } = useThemeTokens();
+  const pending = u.status === 'pending';
+  const unread = !u.readAt;
+  const key = idOf(u);
+  const confirming = confirm?.id === key;
+
+  const accept = async (flags = {}) => {
+    try {
+      await officialApi.accept(setupId, key, flags);
+    } catch (e) {
+      if (e?.response?.status !== 409) throw e;
+      const data = e.response.data;
+      setConfirm({ id: key, errors: data?.errors?.length ? data.errors : [data?.message || 'This change needs your confirmation.'] });
+      return;
+    }
+    setConfirm(null);
+  };
+
+  return (
+    <View style={[styles.item, surface(colors, dark)]}>
+      {unread || pending ? <View style={[styles.edge, { backgroundColor: pending ? colors.warnSolid : colors.accent }]} /> : null}
+      <Text style={[styles.name, { color: colors.ink }]}>{updateText(u)}</Text>
+      <View style={styles.wrap}>
+        {u.change ? <Badge tone={changeTone[u.change] || 'brand'}>{humanize(u.change)}</Badge> : null}
+        {pending ? <Badge tone="amber">Needs you</Badge> : null}
+        {isGone(u) ? <Badge tone="amber">{humanize(u.status)}</Badge> : null}
+        <Text style={[styles.meta, { color: colors.muted }]}>{when(u.createdAt)}</Text>
+      </View>
+
+      {confirming ? (
+        <View style={[styles.item, tint(colors.warnSolid, dark)]}>
+          {confirm.errors.map((x) => <Text key={x} style={[styles.meta, { color: colors.warnFg }]}>{x}</Text>)}
+          <View style={styles.row}>
+            <Btn solid label="Accept anyway" loading={busy === `a${key}`}
+              onPress={() => run(`a${key}`, () => accept({ confirm: true, confirmOverlap: true }), { ok: 'Change accepted.' })} />
+            <Btn label="Cancel" onPress={() => setConfirm(null)} />
+          </View>
+        </View>
+      ) : null}
+
+      {!confirming && pending ? (
+        <View style={styles.row}>
+          <Btn solid label="Accept" loading={busy === `a${key}`} onPress={() => run(`a${key}`, () => accept(), { ok: 'Change accepted.' })} />
+          <Btn label="Dismiss" loading={busy === `d${key}`}
+            onPress={() => run(`d${key}`, () => officialApi.dismiss(setupId, key), { ok: 'Change dismissed.' })} />
+        </View>
+      ) : null}
+      {!confirming && !pending && unread ? (
+        <Btn label="Mark as read" style={styles.start} onPress={() => run(`r${key}`, () => officialApi.read(setupId, key), { quiet: true })} />
+      ) : null}
+    </View>
+  );
+};
+
+const Inbox = ({ updates, setupId, run, busy }) => {
+  const { colors, dark } = useThemeTokens();
+  const [tab, setTab] = useState('all');
+  const [confirm, setConfirm] = useState(null);
+  const current = TABS.find((t) => t[0] === tab);
+  const unread = updates.filter((u) => !u.readAt && u.status !== 'superseded').length;
+  const list = updates
+    .filter(current[2])
+    .sort((a, b) => Number(b.status === 'pending') - Number(a.status === 'pending') || String(b.createdAt).localeCompare(String(a.createdAt)));
+
+  return (
+    <Panel>
+      <View style={styles.row}>
+        <Text style={[styles.head, styles.flex, { color: colors.ink }]}>Updates</Text>
+        {unread > 0 ? (
+          <Btn icon={CheckCheck} label="Mark all read" loading={busy === 'readall'}
+            onPress={() => run('readall', () => officialApi.readAll(setupId), { ok: 'All updates marked as read.' })} />
+        ) : null}
+      </View>
+      <View style={[styles.tabs, surface(colors, dark)]}>
+        {TABS.map(([k, label, match]) => {
+          const on = tab === k;
+          return (
+            <Pressable key={k} onPress={() => setTab(k)} accessibilityRole="tab" accessibilityState={{ selected: on }}
+              style={[styles.tab, on && (dark ? tint(colors.accent, true) : { backgroundColor: colors.accent })]}>
+              <Text style={[styles.tabText, { color: on ? (dark ? colors.ink : '#FFFFFF') : colors.body }]}>
+                {label} {updates.filter(match).length}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {list.length ? (
+        list.map((u) => (
+          <UpdateRow key={idOf(u)} u={u} run={run} busy={busy} setupId={setupId} confirm={confirm} setConfirm={setConfirm} />
+        ))
+      ) : (
+        <Text style={[styles.meta, styles.none, { color: colors.muted }]}>{current[3]}</Text>
+      )}
+    </Panel>
+  );
+};
+
+const Official = () => {
+  const { user, loading: authLoading } = useAuth();
+  const navigate = useNavigate();
+  const { colors, dark } = useThemeTokens();
+  const [st, setSt] = useState({ loading: true, error: '', noSetup: false, setup: null, status: null, joined: false, updates: [], optOuts: [] });
+  const [busy, setBusy] = useState('');
+  const [flash, setFlash] = useState(null);
+  const [leaving, setLeaving] = useState(false);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+
+  const load = useCallback(async () => {
+    setSt((p) => ({ ...p, loading: !p.setup, error: '' }));
+    try {
+      const resolved = await resolveActiveSetup();
+      if (resolved.noSetup || !resolved.setup) {
+        return setSt((p) => ({ ...p, loading: false, noSetup: true, redirectTo: resolved.redirectTo }));
+      }
+      const setup = resolved.setup;
+      const id = setup._id;
+      const status = await officialApi.status(id);
+      const joined = Boolean(status?.officialStatus === 'joined' || status?.joined || status?.isJoined || setup.officialScheduleId);
+      const [updates, optOuts] = await Promise.all([joined ? officialApi.updates(id) : [], officialApi.optOuts(id).catch(() => [])]);
+      setSt({ loading: false, error: '', noSetup: false, setup, status, joined, updates, optOuts });
+    } catch (e) {
+      setSt((p) => ({ ...p, loading: false, error: msg(e, 'Could not load the official schedule') }));
+    }
+  }, []);
+
+  useEffect(() => { if (user) load(); }, [user, load]);
+  usePullToRefresh(() => (user ? load() : null));
+
+  const run = async (key, fn, { ok, reload = true, quiet = false } = {}) => {
+    setBusy(key);
+    setFlash(null);
+    try {
+      await fn();
+      if (ok) setFlash({ tone: 'ok', text: ok });
+      if (reload) await load();
+    } catch (e) {
+      if (!quiet) setFlash({ tone: 'err', text: msg(e) });
+    } finally {
+      setBusy('');
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <View style={styles.page}>
+        <PageSpinner compact label="Official schedule" sub="Syncing class representative updates…" />
+      </View>
+    );
+  }
+
+  const { setup, status, joined, updates, optOuts, loading, error, noSetup } = st;
+  if (noSetup) return <Navigate to={st.redirectTo || ROUTES.setup} replace />;
+
+  const sid = setup?._id;
+  const schedule = status?.schedule ?? status?.officialSchedule;
+  const syncText = status?.sync?.status;
+  const ink = { color: colors.ink };
+  const muted = { color: colors.muted };
+
+  const sync = () =>
+    run('sync', async () => {
+      const r = await officialApi.sync(sid);
+      setSt((p) => ({ ...p, status: { ...p.status, sync: r?.sync ?? r } }));
+    }, { ok: "Synced with your CR's schedule." });
+  const leave = () =>
+    run('leave', async () => {
+      await officialApi.leave(sid, { confirm: true });
+      setLeaving(false);
+    }, { ok: 'You left the official schedule.' });
+
+  return (
+    <View style={styles.page}>
+      <Panel>
+        <View style={styles.row}>
+          <Link to={ROUTES.home} style={StyleSheet.flatten([styles.iconBtn, surface(colors, dark)])}>
+            <ArrowLeft size={16} color={colors.ink} />
+          </Link>
+          <View style={styles.flex}>
+            <Text style={[styles.title, ink]}>Official schedule</Text>
+            <Text style={[styles.meta, muted]}>Your CR's timetable, kept in sync.</Text>
+          </View>
+          {user ? (
+            <Pressable onPress={load} hitSlop={6} accessibilityRole="button" accessibilityLabel="Refresh"
+              style={[styles.iconBtn, surface(colors, dark)]}>
+              <RefreshCw size={15} color={colors.ink} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {user && setup && joined ? (
+          <>
+            <View style={[styles.item, styles.row, surface(colors, dark)]}>
+              <View style={[styles.iconBtn, { backgroundColor: rgba(colors.accent, 0.18, colors.brandBg) }]}>
+                <Megaphone size={16} color={colors.accent} />
+              </View>
+              <View style={styles.flex}>
+                <Text style={[styles.name, ink]}>{schedule ? titleOf(schedule) : setup.name}</Text>
+                <Text style={[styles.meta, muted]}>
+                  In sync{when(setup.joinedOfficialAt) ? `, joined ${when(setup.joinedOfficialAt)}` : ''}
+                  {syncText ? ` · Last sync: ${humanize(syncText).toLowerCase()}` : ''}
+                </Text>
+              </View>
+            </View>
+            {leaving ? (
+              <View style={[styles.item, tint(colors.warnSolid, dark)]}>
+                <Text style={[styles.meta, { color: colors.warnFg }]}>
+                  Leave this schedule? Your setup, classes and attendance stay, but you'll stop receiving changes from your CR.
+                </Text>
+                <View style={styles.row}>
+                  <Btn solid color={colors.badSolid} label="Leave schedule" loading={busy === 'leave'} onPress={leave} />
+                  <Btn label="Stay" onPress={() => setLeaving(false)} />
+                </View>
+              </View>
+            ) : (
+              <View style={styles.row}>
+                <Btn icon={RefreshCw} label="Sync now" color={colors.accent} loading={busy === 'sync'} onPress={sync} style={styles.flex} />
+                <Btn label="Leave" onPress={() => setLeaving(true)} />
+              </View>
+            )}
+          </>
+        ) : null}
+      </Panel>
+
+      {!user ? (
+        <Panel>
+          <Text style={[styles.head, styles.center, ink]}>Log in to see your official schedule</Text>
+          <Text style={[styles.meta, styles.center, muted]}>Official schedules are matched to your college, branch and section.</Text>
+          <Btn solid label="Log in" onPress={() => navigate(ROUTES.login)} />
+        </Panel>
+      ) : (
+        <>
+          {flash ? <Alert type={flash.tone === 'err' ? 'error' : 'success'}>{flash.text}</Alert> : null}
+          {loading && !setup ? <PageSpinner compact label="Syncing schedule" sub="Loading rules, updates, and opt-outs…" /> : null}
+          {error ? (
+            <Panel>
+              <Text style={[styles.head, ink]}>We couldn't load this page</Text>
+              <Text style={[styles.meta, muted]}>{error}. If the server was asleep, it can take up to a minute to wake up.</Text>
+              <Btn label="Try again" onPress={load} style={styles.start} />
+            </Panel>
+          ) : null}
+
+          {setup && joined ? (
+            <>
+              <Inbox updates={updates} setupId={sid} run={run} busy={busy} />
+              <Panel>
+                <Pressable onPress={() => setHiddenOpen((v) => !v)} hitSlop={8} accessibilityState={{ expanded: hiddenOpen }} style={styles.row}>
+                  <Text style={[styles.head, styles.flex, ink]}>Hidden by you {optOuts.length}</Text>
+                  {hiddenOpen ? <ChevronUp size={16} color={colors.muted} /> : <ChevronDown size={16} color={colors.muted} />}
+                </Pressable>
+                {hiddenOpen && !optOuts.length ? (
+                  <Text style={[styles.meta, muted]}>Nothing hidden. Official items you delete show up here so you can bring them back.</Text>
+                ) : null}
+                {hiddenOpen
+                  ? optOuts.map((o) => {
+                      const kind = o.kind ?? o.targetKind;
+                      const oid = o.targetId ?? o.id ?? o._id;
+                      return (
+                        <View key={`${kind}${oid}`} style={[styles.item, styles.row, surface(colors, dark)]}>
+                          <View style={styles.flex}>
+                            <Text style={[styles.name, ink]} numberOfLines={1}>{itemLabel(o) || humanize(kind || 'item')}</Text>
+                            <Text style={[styles.meta, muted]}>{humanize(kind || 'item')}</Text>
+                          </View>
+                          <Btn icon={RotateCcw} label="Restore" loading={busy === `o${oid}`}
+                            onPress={() => run(`o${oid}`, () => officialApi.restore(sid, kind, oid), { ok: 'Item restored.' })} />
+                        </View>
+                      );
+                    })
+                  : null}
+              </Panel>
+            </>
+          ) : null}
+
+          {setup && !joined && !loading ? <OfficialJoin setupId={sid} onJoined={load} /> : null}
+        </>
+      )}
+    </View>
+  );
+};
+
+const styles = StyleSheet.create({
+  page: { width: '100%', maxWidth: 720, alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 10, gap: 8 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  wrap: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 5 },
+  flex: { flex: 1, minWidth: 0 },
+  start: { alignSelf: 'flex-start' },
+  center: { textAlign: 'center' },
+  none: { textAlign: 'center', paddingVertical: 14 },
+  title: { fontSize: 17, fontWeight: '800', letterSpacing: -0.4 },
+  head: { fontSize: 14, fontWeight: '700' },
+  name: { fontSize: 13, fontWeight: '700', lineHeight: 18 },
+  meta: { fontSize: 11.5, lineHeight: 16 },
+  iconBtn: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  item: { borderRadius: 12, padding: 9, gap: 6, overflow: 'hidden' },
+  edge: { position: 'absolute', left: 0, top: 10, bottom: 10, width: 3, borderTopRightRadius: 2, borderBottomRightRadius: 2 },
+  tabs: { flexDirection: 'row', gap: 3, padding: 3, borderRadius: 14 },
+  tab: { flex: 1, height: 30, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+  tabText: { fontSize: 12, fontWeight: '700' },
+});
+
+export default Official;

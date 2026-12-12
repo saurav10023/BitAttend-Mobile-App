@@ -1,0 +1,454 @@
+import React, { useCallback, useMemo, useState } from 'react';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import {
+  Archive, ArrowRight, CalendarDays, CheckCircle2, ChevronRight, ClipboardCheck, Layers, Link2, Plus,
+} from 'lucide-react-native';
+import { useAuth } from '@/context/AuthContext';
+import { useNavigate } from '@/lib/router';
+import { usePullToRefresh } from '@/ScrollToTop';
+import { setupsApi, errMsg } from '@/api/endpoints';
+import { getTonePalette } from '@/lib/attendance';
+import { Alert, PageHeader, PageSpinner, fmtDate } from '@/components/Ui';
+import { ConfirmDialog, FadeIn, Flash, SemesterBar, SkeletonCards, useFlash } from '@/components/Ux';
+import { useThemeTokens } from '@/styles/darkTheme';
+
+const NEW_SETUP_PATH = '/onboarding/setup';
+
+/* ---------- glass helpers ---------- */
+
+const HAIR = StyleSheet.hairlineWidth;
+const LINE = 'rgba(255,255,255,0.11)';
+const SOLID = '#F4F4F5';
+const ON_SOLID = '#111113';
+
+const surface = (colors, dark, pressed) => ({
+  borderWidth: HAIR,
+  backgroundColor: dark ? `rgba(255,255,255,${pressed ? 0.1 : 0.065})` : pressed ? colors.inset : colors.surface,
+  borderColor: dark ? LINE : colors.line,
+  ...(dark ? { borderTopColor: 'rgba(255,255,255,0.20)' } : {}),
+});
+
+const alpha = (c, a, fallback) => {
+  if (!/^#[0-9a-f]{6}$/i.test(c || '')) return fallback;
+  const n = parseInt(c.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+};
+
+// Status colour wash. Only used for green, amber and red in dark mode.
+const tinted = (color, dark) => ({
+  borderWidth: HAIR,
+  backgroundColor: alpha(color, dark ? 0.14 : 0.08, '#F1F5F9'),
+  borderColor: alpha(color, dark ? 0.38 : 0.24, 'rgba(15,23,42,0.08)'),
+});
+
+/* ---------- small building blocks ---------- */
+
+const Pill = ({ tone = 'neutral', palette, icon: Icon, children }) => {
+  const { colors, dark } = useThemeTokens();
+  const box = palette.box[tone] || palette.box.neutral;
+  const status = { green: colors.okSolid, amber: colors.warnSolid, red: colors.badSolid }[tone];
+  const text = dark && !status ? colors.ink : palette.text[tone] || colors.body;
+  const look = !dark ? { backgroundColor: box.backgroundColor } : status ? tinted(status, true) : surface(colors, true);
+  return (
+    <View style={[styles.pill, look]}>
+      {Icon ? <Icon size={11} color={text} /> : <View style={[styles.pillDot, { backgroundColor: text }]} />}
+      <Text style={[styles.pillText, { color: text }]}>{children}</Text>
+    </View>
+  );
+};
+
+const Btn = ({ icon: Icon, label, onPress, disabled, primary, iconAfter, iconColor }) => {
+  const { colors, dark } = useThemeTokens();
+  const fg = !primary ? colors.ink : dark ? ON_SOLID : '#FFFFFF';
+  const glyph = Icon ? <Icon size={14} color={iconColor || fg} /> : null;
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      hitSlop={6}
+      accessibilityRole="button"
+      style={({ pressed }) => [
+        styles.btn,
+        primary
+          ? { backgroundColor: dark ? SOLID : colors.accent, opacity: pressed ? 0.88 : 1 }
+          : surface(colors, dark, pressed),
+        disabled && { opacity: 0.5 },
+      ]}
+    >
+      {!iconAfter && glyph}
+      <Text style={[styles.btnText, { color: fg }]}>{label}</Text>
+      {iconAfter && glyph}
+    </Pressable>
+  );
+};
+
+const ArchiveBtn = ({ name, disabled, onPress }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      hitSlop={8}
+      accessibilityRole="button"
+      accessibilityLabel={`Archive ${name}`}
+      style={({ pressed }) => [styles.iconBtn, surface(colors, dark, pressed), disabled && { opacity: 0.4 }]}
+    >
+      <Archive size={15} color={colors.body} />
+    </Pressable>
+  );
+};
+
+const IconTile = ({ icon: Icon }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <View style={[styles.iconTile, { backgroundColor: dark ? 'rgba(255,255,255,0.08)' : alpha(colors.accent, 0.12, colors.brandBg) }]}>
+      <Icon size={16} color={dark ? colors.ink : colors.accent} />
+    </View>
+  );
+};
+
+/* ---------- pure helpers ---------- */
+
+const scopeOf = (s) =>
+  [s.branch, s.section && `Section ${s.section}`, s.semesterLabel, s.academicYear].filter(Boolean).join(' · ');
+
+const STEPS = [
+  { icon: Layers, title: 'Create a setup', text: 'Name your semester and set its start and end dates.' },
+  { icon: Link2, title: 'Join your class schedule', text: "Follow your CR's official timetable, or add subjects yourself." },
+  { icon: ClipboardCheck, title: 'Mark attendance', text: 'Tap present or absent each day and watch your percentage.' },
+];
+
+const Progress = ({ setup, showBar = true }) => {
+  const { colors } = useThemeTokens();
+  return (
+    <View style={styles.progress}>
+      {showBar ? <SemesterBar start={setup.startDate} end={setup.endDate} /> : null}
+      <Text style={[styles.meta, { color: colors.muted }]}>
+        {fmtDate(setup.startDate)} → {fmtDate(setup.endDate)}
+      </Text>
+    </View>
+  );
+};
+
+/* ---------- current semester ---------- */
+
+const CurrentSetup = ({ setup, busy, palette, onToday, onManage, onArchive }) => {
+  const { colors, dark } = useThemeTokens();
+  const scope = scopeOf(setup);
+  return (
+    <View style={[styles.heroCard, surface(colors, dark)]}>
+      <View style={styles.rowCenter}>
+        <Pill tone="brand" palette={palette} icon={CheckCircle2}>Current</Pill>
+        {setup.officialScheduleId ? <Pill tone="green" palette={palette}>Official</Pill> : null}
+        <View style={styles.flex1} />
+        <ArchiveBtn name={setup.name} disabled={busy} onPress={onArchive} />
+      </View>
+      <Text numberOfLines={1} style={[styles.heroName, { color: colors.ink }]}>{setup.name}</Text>
+      {scope ? <Text numberOfLines={2} style={[styles.meta, { color: colors.muted }]}>{scope}</Text> : null}
+      <Progress setup={setup} />
+      <View style={styles.actions}>
+        <Btn primary icon={ArrowRight} iconAfter label="Today's classes" onPress={onToday} />
+        <Btn label="Manage" onPress={onManage} />
+      </View>
+    </View>
+  );
+};
+
+/* ---------- any other semester: tap the title to open it ---------- */
+
+const SetupCard = ({ setup, busy, palette, onOpen, onActivate, onArchive }) => {
+  const { colors, dark } = useThemeTokens();
+  const archived = setup.status === 'archived';
+  const edge = archived ? colors.muted : dark ? 'rgba(255,255,255,0.45)' : colors.accent;
+  const scope = scopeOf(setup);
+
+  return (
+    <View style={[styles.setupCard, surface(colors, dark)]}>
+      <View style={[styles.edge, { backgroundColor: edge }]} />
+      <Pressable
+        onPress={onOpen}
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${setup.name}`}
+        style={({ pressed }) => [styles.setupTrigger, pressed && { opacity: 0.7 }]}
+      >
+        <View style={styles.flex1}>
+          <Text numberOfLines={1} style={[styles.itemName, { color: colors.ink }]}>{setup.name}</Text>
+          {scope ? <Text numberOfLines={1} style={[styles.meta, { color: colors.muted }]}>{scope}</Text> : null}
+        </View>
+        {archived ? (
+          <Pill tone="amber" palette={palette}>Archived</Pill>
+        ) : setup.officialScheduleId ? (
+          <Pill tone="green" palette={palette}>Official</Pill>
+        ) : null}
+        <ChevronRight size={16} color={colors.muted} />
+      </Pressable>
+
+      <View style={[styles.setupBody, { borderTopColor: dark ? LINE : colors.line }]}>
+        <Progress setup={setup} showBar={!archived} />
+        {!archived ? (
+          <View style={styles.actions}>
+            <Btn icon={CheckCircle2} iconColor={colors.okSolid} label={busy ? 'Saving…' : 'Make current'}
+              disabled={busy} onPress={onActivate} />
+            <View style={styles.flex1} />
+            <ArchiveBtn name={setup.name} disabled={busy} onPress={onArchive} />
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+};
+
+/* ---------- first-time and empty states ---------- */
+
+const Onboarding = ({ onCreate }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <FadeIn>
+      <View style={[styles.heroCard, surface(colors, dark)]}>
+        <Text style={[styles.heroName, { color: colors.ink }]}>Let's get your semester started</Text>
+        <Text style={[styles.meta, { color: colors.muted }]}>Three quick steps and your timetable is ready.</Text>
+        <View style={styles.steps}>
+          {STEPS.map(({ icon, title, text }, i) => (
+            <View key={title} style={[styles.step, surface(colors, dark)]}>
+              <IconTile icon={icon} />
+              <View style={styles.flex1}>
+                <Text style={[styles.itemName, { color: colors.ink }]}>{i + 1}. {title}</Text>
+                <Text style={[styles.meta, { color: colors.muted }]}>{text}</Text>
+              </View>
+            </View>
+          ))}
+        </View>
+        <View style={styles.startRow}>
+          <Btn primary icon={Plus} label="Create my first setup" onPress={onCreate} />
+        </View>
+      </View>
+    </FadeIn>
+  );
+};
+
+const Notice = ({ title, text, action }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <FadeIn>
+      <View style={[styles.emptyBox, surface(colors, dark)]}>
+        <IconTile icon={CalendarDays} />
+        <Text style={[styles.itemName, { color: colors.ink }]}>{title}</Text>
+        <Text style={[styles.meta, styles.center, { color: colors.muted }]}>{text}</Text>
+        {action || null}
+      </View>
+    </FadeIn>
+  );
+};
+
+const ArchiveDialog = ({ setup, isCurrent, busy, onConfirm, onClose }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <ConfirmDialog open={Boolean(setup)} title="Archive this setup?" confirmLabel="Archive setup"
+      busy={busy} onConfirm={onConfirm} onClose={onClose}>
+      <Text style={[styles.dialogText, { color: colors.body }]}>
+        <Text style={{ fontWeight: '700', color: colors.ink }}>{setup?.name}</Text> becomes read-only: you can still look at it, but you can no longer change its classes or attendance.
+      </Text>
+      {isCurrent ? (
+        <View style={[styles.warning, tinted(colors.warnSolid, dark)]}>
+          <Text style={[styles.dialogText, { color: colors.warnFg }]}>
+            It is your current setup, so you will need to make another one current afterwards.
+          </Text>
+        </View>
+      ) : null}
+    </ConfirmDialog>
+  );
+};
+
+/* ---------- screen ---------- */
+
+const Setups = () => {
+  const { user, refreshUser } = useAuth();
+  const navigate = useNavigate();
+  const { colors, dark } = useThemeTokens();
+  const palette = useMemo(() => getTonePalette(colors), [colors]);
+
+  const [all, setAll] = useState([]);
+  const [filter, setFilter] = useState('all');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busyId, setBusyId] = useState(null);
+  const [flashMsg, flash] = useFlash();
+  const [toArchive, setToArchive] = useState(null);
+
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      setAll(await setupsApi.list());
+    } catch (e) {
+      setError(errMsg(e, 'Could not load setups'));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+  usePullToRefresh(() => Promise.all([load(), refreshUser?.()]));
+
+  const current = useMemo(
+    () => all.find((s) => s._id === user?.activeSetupId && s.status !== 'archived'),
+    [all, user]
+  );
+  const counts = useMemo(() => {
+    const archived = all.filter((s) => s.status === 'archived').length;
+    return { all: all.length, active: all.length - archived, archived };
+  }, [all]);
+
+  const showHero = Boolean(current) && filter !== 'archived';
+  const visible = all
+    .filter((s) => filter === 'all' || (filter === 'archived') === (s.status === 'archived'))
+    .filter((s) => !(showHero && s._id === current._id));
+
+  const act = async (id, fn, failText, okText) => {
+    setBusyId(id);
+    setError('');
+    try {
+      await fn(id);
+      await Promise.all([load(), refreshUser?.()]);
+      if (okText) flash(okText);
+    } catch (e) {
+      setError(errMsg(e, failText));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const activate = (s) => act(s._id, setupsApi.activate, 'Could not activate', `"${s.name}" is now your current setup`);
+
+  const confirmArchive = async () => {
+    const s = toArchive;
+    await act(s._id, setupsApi.archive, 'Could not archive', `"${s.name}" archived`);
+    setToArchive(null);
+  };
+
+  const create = () => navigate(NEW_SETUP_PATH);
+  const filters = [
+    { k: 'all', l: `All ${counts.all}` },
+    { k: 'active', l: `Active ${counts.active}` },
+    { k: 'archived', l: `Archived ${counts.archived}` },
+  ];
+
+  return (
+    <View style={styles.page}>
+      <PageHeader title="Your setups" subtitle="One setup is one semester."
+        action={<Btn primary icon={Plus} label="New setup" onPress={create} />} />
+
+      {error ? <Alert type="error" style={styles.gapB}>{error}</Alert> : null}
+      <Flash message={flashMsg} />
+
+      {loading ? (
+        <PageSpinner compact label="Loading your setups" sub="Gathering your semesters…">
+          <SkeletonCards count={3} height={96} />
+        </PageSpinner>
+      ) : all.length === 0 ? (
+        <Onboarding onCreate={create} />
+      ) : (
+        <View style={styles.stack}>
+          {showHero ? (
+            <FadeIn>
+              <CurrentSetup
+                setup={current}
+                busy={busyId === current._id}
+                palette={palette}
+                onToday={() => navigate('/dashboard')}
+                onManage={() => navigate(`/setups/${current._id}`)}
+                onArchive={() => setToArchive(current)}
+              />
+            </FadeIn>
+          ) : null}
+
+          {!current ? (
+            <Notice
+              title="No current setup"
+              text="Make one of your setups current to open Today, Timetable, Attendance and Calendar."
+              action={<Btn primary icon={Plus} label="Create new setup" onPress={create} />}
+            />
+          ) : null}
+
+          <View style={[styles.segment, surface(colors, dark)]}>
+            {filters.map(({ k, l }) => {
+              const on = filter === k;
+              return (
+                <Pressable key={k} onPress={() => setFilter(k)} accessibilityRole="tab" accessibilityState={{ selected: on }}
+                  style={[styles.segBtn, on && { backgroundColor: dark ? SOLID : colors.accent }]}>
+                  <Text style={[styles.btnText, { color: on ? (dark ? ON_SOLID : '#FFFFFF') : colors.body }]}>{l}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {visible.length === 0 ? (
+            <Notice
+              title={filter === 'archived' ? 'No archived setups' : showHero ? "That's your only active setup" : 'Nothing here'}
+              text={filter === 'archived' ? 'Old semesters will appear here when you archive them.' : 'Create another one whenever a new semester begins.'}
+            />
+          ) : (
+            <View style={styles.stack}>
+              {visible.map((s, i) => (
+                <FadeIn key={s._id} delay={Math.min(i, 6) * 45}>
+                  <SetupCard
+                    setup={s}
+                    busy={busyId === s._id}
+                    palette={palette}
+                    onOpen={() => navigate(`/setups/${s._id}`)}
+                    onActivate={() => activate(s)}
+                    onArchive={() => setToArchive(s)}
+                  />
+                </FadeIn>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
+
+      <ArchiveDialog
+        setup={toArchive}
+        isCurrent={Boolean(toArchive) && toArchive._id === user?.activeSetupId}
+        busy={Boolean(toArchive) && busyId === toArchive._id}
+        onConfirm={confirmArchive}
+        onClose={() => setToArchive(null)}
+      />
+    </View>
+  );
+};
+
+const styles = StyleSheet.create({
+  page: { width: '100%', maxWidth: 720, alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 10 },
+  stack: { gap: 8 },
+  flex1: { flex: 1, minWidth: 0 },
+  gapB: { marginBottom: 10 },
+  center: { textAlign: 'center' },
+  rowCenter: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  edge: { position: 'absolute', left: 0, top: 10, bottom: 10, width: 3, borderTopRightRadius: 2, borderBottomRightRadius: 2 },
+  iconTile: { width: 32, height: 32, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  iconBtn: { width: 36, height: 36, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  pill: { flexDirection: 'row', alignItems: 'center', gap: 5, minHeight: 22, paddingHorizontal: 9, borderRadius: 999 },
+  pillDot: { width: 6, height: 6, borderRadius: 3 },
+  pillText: { fontSize: 11, fontWeight: '700' },
+  btn: { minHeight: 36, borderRadius: 10, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
+  btnText: { fontSize: 12.5, fontWeight: '700' },
+  heroCard: { borderRadius: 14, padding: 12, gap: 4 },
+  heroName: { fontSize: 18, fontWeight: '800', letterSpacing: -0.4, marginTop: 6 },
+  meta: { fontSize: 11.5, lineHeight: 16 },
+  progress: { marginTop: 8, gap: 4 },
+  actions: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 },
+  setupCard: { borderRadius: 14, overflow: 'hidden' },
+  setupTrigger: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 13, paddingRight: 10, paddingVertical: 10 },
+  itemName: { fontSize: 13.5, lineHeight: 18, fontWeight: '700' },
+  setupBody: { borderTopWidth: HAIR, paddingHorizontal: 13, paddingTop: 2, paddingBottom: 11 },
+  steps: { gap: 6, marginVertical: 10 },
+  step: { flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 12, padding: 9 },
+  startRow: { alignItems: 'flex-start' },
+  emptyBox: { borderRadius: 14, padding: 18, alignItems: 'center', gap: 6 },
+  segment: { flexDirection: 'row', borderRadius: 12, padding: 3, gap: 3 },
+  segBtn: { flex: 1, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  dialogText: { fontSize: 13, lineHeight: 19 },
+  warning: { marginTop: 10, borderRadius: 12, padding: 10 },
+});
+
+export default Setups;

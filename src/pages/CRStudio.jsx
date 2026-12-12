@@ -1,0 +1,644 @@
+import React, { useCallback, useMemo, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { ChevronDown, ChevronRight, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-react-native';
+import { useAuth } from '@/context/AuthContext';
+import { Link } from '@/lib/router';
+import { usePullToRefresh } from '@/ScrollToTop';
+import { officialSchedulesApi, scheduleRolesApi, errMsg } from '@/api/endpoints';
+import { cleanGroups } from '@/lib/groups';
+import { Alert, Badge, Button, EmptyState, Field, PageSpinner, fmtDate } from '@/components/Ui';
+import { FormModal } from '@/components/FormKit';
+import ActionDialog from '@/components/ActionDialog';
+import GroupsEditor from '@/components/GroupsEditor';
+import SemesterMeter from '@/components/SemesterMeter';
+import Choice from '@/components/Choice';
+import { BRANCHES, SECTIONS, SEMESTERS, academicYearOptions, pickOption, withCurrent } from '@/lib/academic';
+import { useThemeTokens } from '@/styles/darkTheme';
+
+/* ───── Liquid Glass ───── */
+const HAIR = StyleSheet.hairlineWidth;
+const SOLID = '#F4F4F5';
+const ON_SOLID = '#111113';
+const rgba = (c, a, fb) => {
+  if (!/^#[0-9a-f]{6}$/i.test(c || '')) return fb;
+  const n = parseInt(c.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+};
+const surface = (colors, dark, pressed) => ({
+  borderWidth: HAIR,
+  backgroundColor: dark ? `rgba(255,255,255,${pressed ? 0.1 : 0.065})` : pressed ? colors.inset : colors.surface,
+  borderColor: dark ? 'rgba(255,255,255,0.11)' : colors.line,
+  ...(dark ? { borderTopColor: 'rgba(255,255,255,0.20)' } : {}),
+});
+// Selected state: neutral in dark mode, soft accent in light mode.
+const tint = (c, dark, pressed) =>
+  dark
+    ? { ...surface(null, true), backgroundColor: `rgba(255,255,255,${pressed ? 0.18 : 0.13})`, borderTopColor: 'rgba(255,255,255,0.32)' }
+    : { borderWidth: HAIR, backgroundColor: rgba(c, pressed ? 0.15 : 0.08, '#F1F5F9'), borderColor: rgba(c, 0.24, '#CBD5E1') };
+const Panel = ({ style, children }) => {
+  const { colors, dark } = useThemeTokens();
+  return <View style={[surface(colors, dark), style, { borderRadius: 14, overflow: 'hidden' }]}>{children}</View>;
+};
+
+/* ───── constants & helpers ───── */
+const roleTone = { approved: 'green', active: 'green', pending: 'amber', rejected: 'red', revoked: 'red', withdrawn: 'neutral' };
+const statusLabel = { approved: 'Approved', active: 'Approved', pending: 'Awaiting review', rejected: 'Rejected', revoked: 'Removed', withdrawn: 'Withdrawn' };
+const roleName = { cr: 'Class Representative', admin: 'College Admin' };
+const schedTone = { published: 'green', draft: 'amber', archived: 'neutral' };
+const schedLabel = { published: 'Live', draft: 'Draft', archived: 'Archived' };
+const isApproved = (r) => r.status === 'approved' || r.status === 'active';
+const idOf = (x) => x?._id || x?.id;
+const scopeOf = (r) => [r.college, r.branch, r.section && `Section ${r.section}`].filter(Boolean).join(' · ');
+const asList = (d) => (Array.isArray(d) ? d : d?.requests || d?.items || d?.roles || []);
+const norm = (v) => String(v || '').trim().toLowerCase();
+const semOf = (s) => {
+  if (Number.isFinite(s?.semesterNumber)) return s.semesterNumber;
+  const m = String(s?.semesterLabel || '').match(/\d+/);
+  return m ? Number(m[0]) : null;
+};
+const EXISTING = 'existingScheduleId:';
+const STEPS = ['Request your role with college, branch and section.', "An admin checks that you are your class's CR.", 'Publish your schedule so students stay in sync.'];
+const OWNERS = [['all', 'Everyone'], ['mine', 'Mine'], ['others', 'Classmates']];
+const SORTS = [['updated', 'Recent'], ['semester', 'Semester'], ['students', 'Students'], ['name', 'Branch']];
+const blankReq = { college: '', role: 'cr', branch: '', section: '', requestNote: '' };
+
+/* ───── small pieces ───── */
+const IconBtn = ({ icon: Icon, label, onPress, active, disabled }) => {
+  const { colors, dark } = useThemeTokens();
+  return (
+    <Pressable onPress={onPress} disabled={disabled} hitSlop={6} accessibilityRole="button" accessibilityLabel={label}
+      style={({ pressed }) => [st.iconBtn, active ? tint(colors.accent, dark, pressed) : surface(colors, dark, pressed), disabled && st.dim]}>
+      <Icon size={16} color={active && !dark ? colors.accent : colors.ink} />
+    </Pressable>
+  );
+};
+const Chips = ({ items, value, onChange }) => {
+  const { colors, dark } = useThemeTokens();
+  const solid = dark ? SOLID : colors.accent;
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={st.chips}>
+      {items.map(([key, label]) => {
+        const on = value === key;
+        return (
+          <Pressable key={key} onPress={() => onChange(key)} hitSlop={4} accessibilityRole="button" accessibilityState={{ selected: on }}
+            style={[st.chip, surface(colors, dark), on && { backgroundColor: solid, borderColor: solid, borderTopColor: solid }]}>
+            <Text style={[st.chipText, { color: on ? (dark ? ON_SOLID : '#FFFFFF') : colors.body }]}>{label}</Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+};
+const Primary = ({ icon: Icon, label, onPress, style }) => {
+  const { colors, dark } = useThemeTokens();
+  const fg = dark ? ON_SOLID : '#FFFFFF';
+  return (
+    <Pressable onPress={onPress} accessibilityRole="button"
+      style={({ pressed }) => [st.primary, { backgroundColor: dark ? SOLID : colors.accent, opacity: pressed ? 0.85 : 1 }, style]}>
+      {Icon ? <Icon size={14} color={fg} /> : null}
+      <Text style={[st.link, { color: fg }]}>{label}</Text>
+    </Pressable>
+  );
+};
+
+/* ───── screen ───── */
+const CRStudio = () => {
+  const { user } = useAuth();
+  const { colors, dark } = useThemeTokens();
+
+  const [roles, setRoles] = useState([]);
+  const [schedules, setSchedules] = useState([]);
+  const [requests, setRequests] = useState([]);
+  const [reqLoadError, setReqLoadError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
+  const [q, setQ] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [owner, setOwner] = useState('all');
+  const [sem, setSem] = useState('all');
+  const [sort, setSort] = useState('updated');
+  const [showFilters, setShowFilters] = useState(false);
+  const [showRoles, setShowRoles] = useState(false);
+
+  const approved = roles.filter(isApproved);
+  const canManage = approved.length > 0;
+  const isAdmin = approved.some((r) => r.role === 'admin') || user?.role === 'admin';
+  const hasPending = roles.some((r) => r.status === 'pending');
+
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      const r = await scheduleRolesApi.mine();
+      setRoles(r);
+      const ok = r.filter(isApproved);
+      if (ok.length) {
+        const [act, arc] = await Promise.allSettled([officialSchedulesApi.list(), officialSchedulesApi.list({ status: 'archived' })]);
+        if (act.status === 'rejected') {
+          setSchedules([]);
+          setError(errMsg(act.reason, "We couldn't load your schedules. Please refresh and try again."));
+        } else {
+          if (arc.status !== 'fulfilled') setError("Archived schedules couldn't be loaded. Your live and draft schedules are shown.");
+          const all = [...act.value, ...(arc.status === 'fulfilled' ? arc.value : [])];
+          setSchedules([...new Map(all.map((s) => [String(idOf(s)), s])).values()]);
+        }
+      } else setSchedules([]);
+
+      let list = [];
+      let listError = '';
+      if (ok.some((x) => x.role === 'admin') || user?.role === 'admin') {
+        try {
+          list = asList(await scheduleRolesApi.requests({ status: 'pending' }));
+        } catch (e) {
+          listError = errMsg(e, 'Could not load role requests.');
+        }
+      }
+      setRequests(list);
+      setReqLoadError(listError);
+    } catch (e) {
+      setError(errMsg(e, "We couldn't load your roles. Please refresh and try again."));
+    } finally {
+      setLoading(false);
+    }
+  }, [user?.role]);
+
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+  usePullToRefresh(load);
+  const refresh = async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  };
+
+  /* role request */
+  const [reqOpen, setReqOpen] = useState(false);
+  const [req, setReq] = useState(blankReq);
+  const [reqInitial, setReqInitial] = useState('');
+  const [reqErrors, setReqErrors] = useState({});
+  const [reqBusy, setReqBusy] = useState(false);
+  const [reqError, setReqError] = useState('');
+
+  const openReq = () => {
+    const f = { ...blankReq, college: user?.college || '', branch: pickOption(BRANCHES, user?.branch), section: pickOption(SECTIONS, user?.section) };
+    setReq(f);
+    setReqInitial(JSON.stringify(f));
+    setReqErrors({});
+    setReqError('');
+    setReqOpen(true);
+  };
+  const setR = (k) => (v) => {
+    setReq((r) => ({ ...r, [k]: v }));
+    setReqErrors((x) => ({ ...x, [k]: undefined }));
+  };
+  const submitReq = async () => {
+    if (reqBusy) return;
+    const errs = {};
+    const cr = req.role === 'cr';
+    if (!req.college.trim()) errs.college = 'Enter your college name.';
+    if (cr && !req.branch.trim()) errs.branch = 'Choose your branch.';
+    if (cr && !req.section.trim()) errs.section = 'Choose your section.';
+    setReqErrors(errs);
+    if (Object.keys(errs).length) return;
+    setReqBusy(true);
+    setReqError('');
+    try {
+      await scheduleRolesApi.request({
+        college: req.college.trim().replace(/\s+/g, ' '),
+        role: req.role,
+        ...(cr ? { branch: req.branch.trim(), section: req.section.trim() } : {}),
+        ...(req.requestNote.trim() ? { requestNote: req.requestNote.trim() } : {}),
+      });
+      setReqOpen(false);
+      await load();
+    } catch (e) {
+      setReqError(errMsg(e, "We couldn't send your request. Please try again."));
+    } finally {
+      setReqBusy(false);
+    }
+  };
+
+  /* approve / reject / withdraw */
+  const [dialog, setDialog] = useState(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
+  const openDialog = (kind, role) => {
+    setDialogError('');
+    setDialog({ kind, role });
+  };
+  const runDialog = async (note) => {
+    const { kind, role } = dialog;
+    setDialogBusy(true);
+    setDialogError('');
+    try {
+      if (kind === 'withdraw') await scheduleRolesApi.withdraw(idOf(role));
+      else await scheduleRolesApi[kind](idOf(role), note);
+      setDialog(null);
+      await load();
+    } catch (e) {
+      setDialogError(errMsg(e, "That didn't work. Please try again."));
+    } finally {
+      setDialogBusy(false);
+    }
+  };
+  const who = (r) => r.userId?.fullName || r.user?.fullName || r.username || 'this student';
+  const dialogCfg = () => {
+    if (!dialog) return {};
+    const { kind, role } = dialog;
+    const pending = role.status === 'pending';
+    if (kind === 'withdraw')
+      return {
+        title: pending ? 'Cancel this request?' : 'Step down from this role?',
+        text: pending
+          ? 'Your request will be withdrawn. You can send a new one any time.'
+          : 'You will lose access to create and publish schedules for this role. You can request it again later.',
+        confirmLabel: pending ? 'Cancel request' : 'Step down',
+        cancelLabel: 'Keep it',
+        tone: 'danger',
+      };
+    if (kind === 'approve')
+      return {
+        title: 'Approve this request?',
+        text: `${who(role)} will become ${roleName[role.role] || role.role} for ${scopeOf(role) || 'their college'}.`,
+        noteLabel: 'Note for the student (optional)',
+        confirmLabel: 'Approve',
+      };
+    return {
+      title: 'Reject this request?',
+      text: `${who(role)} will be told their request was rejected.`,
+      noteLabel: 'Reason (optional)',
+      notePlaceholder: 'For example: please ask your class teacher to confirm',
+      confirmLabel: 'Reject',
+      tone: 'danger',
+    };
+  };
+  const cfg = dialogCfg();
+
+  /* new schedule */
+  const [newOpen, setNewOpen] = useState(false);
+  const [form, setForm] = useState({});
+  const [groups, setGroups] = useState([]);
+  const [newInitial, setNewInitial] = useState('');
+  const [errors, setErrors] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [existingId, setExistingId] = useState('');
+
+  const openNew = () => {
+    const base = approved.find((r) => r.role === 'cr') || approved[0] || {};
+    const f = {
+      college: base.college || user?.college || '', academicYear: '', semesterLabel: '',
+      branch: pickOption(BRANCHES, base.branch || user?.branch), section: pickOption(SECTIONS, base.section || user?.section),
+      semesterStart: '', semesterEnd: '',
+    };
+    setForm(f);
+    setGroups([]);
+    setNewInitial(JSON.stringify({ f, g: [] }));
+    setErrors({});
+    setFormError('');
+    setExistingId('');
+    setNewOpen(true);
+  };
+  const setF = (k) => (v) => {
+    setForm((f) => ({ ...f, [k]: v }));
+    setErrors((x) => ({ ...x, [k]: undefined }));
+    setExistingId('');
+  };
+  const setStart = (v) => {
+    setForm((f) => ({ ...f, semesterStart: v, semesterEnd: f.semesterEnd && f.semesterEnd < v ? v : f.semesterEnd }));
+    setErrors((x) => ({ ...x, semesterStart: undefined, semesterEnd: undefined }));
+  };
+
+  const duplicate = useMemo(() => {
+    if (!newOpen || !form.academicYear || !form.semesterLabel || !form.branch || !form.section) return null;
+    return schedules.find((s) => s.status !== 'archived' && semOf(s) === semOf({ semesterLabel: form.semesterLabel }) &&
+      ['academicYear', 'branch', 'section'].every((k) => norm(s[k]) === norm(form[k])));
+  }, [newOpen, form, schedules]);
+
+  const createSchedule = async () => {
+    if (saving) return;
+    const errs = {};
+    [['college', 'college'], ['academicYear', 'academic year'], ['semesterLabel', 'semester'], ['branch', 'branch'], ['section', 'section']]
+      .forEach(([k, l]) => { if (!(form[k] || '').trim()) errs[k] = `${k === 'college' ? 'Enter' : 'Choose'} the ${l}.`; });
+    if (!form.semesterStart) errs.semesterStart = 'Pick the start date.';
+    if (!form.semesterEnd) errs.semesterEnd = 'Pick the end date.';
+    else if (form.semesterStart && form.semesterEnd < form.semesterStart) errs.semesterEnd = 'Must be on or after the start date.';
+    setErrors(errs);
+    if (Object.keys(errs).length) return setFormError('Check the highlighted fields.');
+    if (duplicate) return setFormError('This class already has a schedule for that semester. Open it instead of creating a second one.');
+    const { groups: cleaned, error: groupError } = cleanGroups(groups);
+    if (groupError) return setFormError(groupError);
+    setSaving(true);
+    setFormError('');
+    setExistingId('');
+    try {
+      await officialSchedulesApi.create({ ...Object.fromEntries(Object.entries(form).map(([k, v]) => [k, v.trim()])), groups: cleaned });
+      setNewOpen(false);
+      await load();
+    } catch (e) {
+      const list = Array.isArray(e?.response?.data?.errors) ? e.response.data.errors : [];
+      const found = list.find((d) => typeof d === 'string' && d.startsWith(EXISTING));
+      if (found) {
+        setExistingId(found.slice(EXISTING.length));
+        setFormError(e.response.data.message || 'This class already has a schedule.');
+      } else setFormError(errMsg(e, "We couldn't create the schedule. Please check the details and try again."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  /* derived list */
+  const count = (k) => schedules.filter((s) => (k === 'all' ? s.status !== 'archived' : s.status === k)).length;
+  const sems = [...new Set(schedules.map(semOf).filter((n) => n !== null))].sort((a, b) => b - a);
+  const view = useMemo(() => {
+    const needle = norm(q);
+    const recent = (a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0);
+    const sorters = {
+      updated: recent,
+      semester: (a, b) => (semOf(b) ?? -1) - (semOf(a) ?? -1) || recent(a, b),
+      students: (a, b) => (b.students || 0) - (a.students || 0) || recent(a, b),
+      name: (a, b) => `${a.branch} ${a.section}`.localeCompare(`${b.branch} ${b.section}`) || recent(a, b),
+    };
+    return schedules
+      .filter((s) =>
+        (statusFilter === 'all' ? s.status !== 'archived' : s.status === statusFilter) &&
+        (owner === 'all' || (owner === 'mine') === Boolean(s.mine)) &&
+        (sem === 'all' || semOf(s) === Number(sem)) &&
+        (!needle || [s.branch, s.section, s.semesterLabel, s.academicYear, s.college, s.createdByName].join(' ').toLowerCase().includes(needle)))
+      .sort(sorters[sort] || recent);
+  }, [schedules, q, statusFilter, owner, sem, sort]);
+
+  const advanced = [owner !== 'all', sem !== 'all', sort !== 'updated'].filter(Boolean).length;
+  const filtered = q.trim() || statusFilter !== 'all' || owner !== 'all' || sem !== 'all';
+  const clearFilters = () => { setQ(''); setStatusFilter('all'); setOwner('all'); setSem('all'); };
+
+  if (loading) return <PageSpinner label="Opening CR Studio" sub="Loading your roles and official schedules…" />;
+
+  const ink = { color: colors.ink };
+  const muted = { color: colors.muted };
+  const hi = dark ? colors.ink : colors.accent;
+  const hasList = canManage && schedules.length > 0;
+
+  const requestsCard = isAdmin ? (
+    <Panel style={st.card}>
+      <View style={st.row}>
+        <Text style={[st.head, st.flex, ink]}>Role requests {requests.length || ''}</Text>
+        <Text style={[st.meta, muted]}>Approve only people you know</Text>
+      </View>
+      {reqLoadError ? <Alert type="error">{reqLoadError}</Alert> : null}
+      {!requests.length && !reqLoadError ? <Text style={[st.meta, muted]}>No requests waiting for review.</Text> : null}
+      {requests.map((r) => (
+        <View key={idOf(r)} style={[st.item, surface(colors, dark)]}>
+          <Text style={[st.name, ink]}>{who(r)}</Text>
+          <Text style={[st.meta, muted]}>{roleName[r.role] || r.role} · {scopeOf(r)}</Text>
+          {r.requestNote ? <Text style={[st.meta, st.italic, { color: colors.body }]}>“{r.requestNote}”</Text> : null}
+          <View style={st.row}>
+            <Primary label="Approve" onPress={() => openDialog('approve', r)} style={st.flex} />
+            <Button size="sm" variant="glass" onPress={() => openDialog('reject', r)} style={st.flex}>Reject</Button>
+          </View>
+        </View>
+      ))}
+    </Panel>
+  ) : null;
+
+  const renderSchedule = (s) => {
+    const sid = idOf(s);
+    const c = s.counts || {};
+    const bar = s.status === 'published' ? colors.okSolid : s.status === 'draft' ? colors.warnSolid : colors.lineStrong;
+    return (
+      <Link key={sid} to={`/cr-studio/${sid}`}>
+        <View style={[st.sched, surface(colors, dark)]}>
+          <View style={[st.edge, { backgroundColor: bar }]} />
+          <View style={st.row}>
+            <Text style={[st.name, st.flex, ink]} numberOfLines={1}>
+              {[s.branch, s.section && `Section ${s.section}`].filter(Boolean).join(' ') || 'Schedule'}
+            </Text>
+            <Badge tone={schedTone[s.status] || 'neutral'}>{schedLabel[s.status] || s.status}</Badge>
+            <ChevronRight size={15} color={colors.faint} />
+          </View>
+          <Text style={[st.meta, { color: colors.body }]} numberOfLines={1}>
+            {[s.semesterLabel, s.academicYear, s.college].filter(Boolean).join(' · ')}
+          </Text>
+          <Text style={[st.meta, muted]} numberOfLines={1}>
+            {c.subjects ?? 0} subjects · {c.rules ?? 0} classes · {s.students ?? 0} students
+          </Text>
+          <SemesterMeter start={s.semesterStart} end={s.semesterEnd} />
+          <View style={st.row}>
+            <Text style={[st.small, st.flex, muted]} numberOfLines={1}>{fmtDate(s.semesterStart)} – {fmtDate(s.semesterEnd)}</Text>
+            <Text style={[st.small, { color: s.mine ? hi : colors.muted }]} numberOfLines={1}>
+              By {s.mine ? 'You' : s.createdByName || 'A classmate CR'}
+            </Text>
+          </View>
+        </View>
+      </Link>
+    );
+  };
+
+  const half = (child) => <View style={st.flex}>{child}</View>;
+  const choice = (label, key, options, values, set, errs) =>
+    half(<Choice label={label} value={values[key] || ''} options={withCurrent(options, values[key])} onChange={set(key)} error={errs[key]} />);
+
+  return (
+    <View style={st.page}>
+      <Panel style={st.card}>
+        <View style={st.row}>
+          <Text style={[st.title, st.flex, ink]}>CR Studio</Text>
+          {canManage ? (
+            <>
+              <IconBtn icon={RefreshCw} label="Refresh" onPress={refresh} disabled={refreshing} />
+              <Primary icon={Plus} label="New" onPress={openNew} />
+            </>
+          ) : null}
+        </View>
+        {hasList ? (
+          <>
+            <View style={st.row}>
+              <View style={[st.search, surface(colors, dark)]}>
+                <Search size={14} color={colors.faint} />
+                <TextInput value={q} onChangeText={setQ} placeholder="Search schedules" placeholderTextColor={colors.faint} style={[st.input, ink]} />
+                {q ? <Pressable onPress={() => setQ('')} hitSlop={10}><X size={14} color={colors.muted} /></Pressable> : null}
+              </View>
+              <IconBtn icon={SlidersHorizontal} label={`Filters, ${advanced} active`} active={showFilters || advanced > 0} onPress={() => setShowFilters((v) => !v)} />
+            </View>
+            <View style={st.stats}>
+              {[['all', 'All'], ['published', 'Live'], ['draft', 'Drafts'], ['archived', 'Archived']].map(([key, label]) => (
+                <Pressable key={key} onPress={() => setStatusFilter(key)} accessibilityState={{ selected: statusFilter === key }}
+                  style={[st.stat, statusFilter === key ? tint(colors.accent, dark) : surface(colors, dark)]}>
+                  <Text style={[st.statVal, ink]}>{count(key)}</Text>
+                  <Text style={[st.small, muted]}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
+            {showFilters ? (
+              <>
+                <Chips items={OWNERS} value={owner} onChange={setOwner} />
+                {sems.length > 1 ? <Chips items={[['all', 'All semesters'], ...sems.map((n) => [String(n), `Sem ${n}`])]} value={sem} onChange={setSem} /> : null}
+                <Chips items={SORTS} value={sort} onChange={setSort} />
+              </>
+            ) : null}
+          </>
+        ) : null}
+      </Panel>
+
+      {error ? <Alert type="error">{error}</Alert> : null}
+      {requests.length || reqLoadError ? requestsCard : null}
+
+      {canManage && !schedules.length ? (
+        error ? (
+          <Button variant="glass" onPress={refresh} disabled={refreshing}>Try again</Button>
+        ) : (
+          <EmptyState title="No schedules yet" text="Create a draft, add subjects and weekly classes, then publish it so your class can join."
+            action={<Primary label="New schedule" onPress={openNew} />} />
+        )
+      ) : null}
+
+      {hasList ? (
+        <View style={st.list}>
+          {filtered ? (
+            <Pressable onPress={clearFilters} hitSlop={8} style={st.row}>
+              <Text style={[st.meta, st.flex, muted]}>{view.length} shown</Text>
+              <Text style={[st.link, { color: hi }]}>Clear filters</Text>
+            </Pressable>
+          ) : null}
+          {view.length ? view.map(renderSchedule) : <Text style={[st.meta, st.none, muted]}>No schedules match these filters.</Text>}
+        </View>
+      ) : null}
+
+      {!canManage ? (
+        <Panel style={st.card}>
+          <Text style={[st.head, ink]}>Publish a schedule for your class</Text>
+          {STEPS.map((text, i) => (
+            <View key={text} style={st.row}>
+              <View style={[st.num, tint(colors.accent, dark)]}><Text style={[st.link, { color: hi }]}>{i + 1}</Text></View>
+              <Text style={[st.meta, st.flex, { color: colors.body }]}>{text}</Text>
+            </View>
+          ))}
+          {hasPending ? (
+            <Alert type="info">Your request is with a college admin. You can create schedules once it is approved.</Alert>
+          ) : (
+            <Primary icon={Sparkles} label="Request a role" onPress={openReq} />
+          )}
+        </Panel>
+      ) : null}
+
+      <Panel style={st.card}>
+        <Pressable disabled={!canManage} onPress={() => setShowRoles((v) => !v)} hitSlop={8} style={st.row}>
+          <ShieldCheck size={15} color={hi} />
+          <Text style={[st.head, st.flex, ink]}>Your roles {roles.length || ''}</Text>
+          {canManage ? <ChevronDown size={15} color={colors.muted} style={{ transform: [{ rotate: showRoles ? '180deg' : '0deg' }] }} /> : null}
+        </Pressable>
+        {!canManage || showRoles ? (
+          <>
+            {!roles.length ? <Text style={[st.meta, muted]}>You are a regular student right now. Request a role if you are your class's CR.</Text> : null}
+            {roles.map((r) => (
+              <View key={idOf(r)} style={[st.item, st.roleRow, surface(colors, dark)]}>
+                <View style={st.flex}>
+                  <Text style={[st.name, ink]}>{roleName[r.role] || r.role}</Text>
+                  <Text style={[st.meta, muted]} numberOfLines={2}>{scopeOf(r)}</Text>
+                </View>
+                <Badge tone={roleTone[r.status] || 'neutral'}>{statusLabel[r.status] || r.status}</Badge>
+                {r.status === 'pending' || isApproved(r) ? (
+                  <Button size="sm" variant="ghost" onPress={() => openDialog('withdraw', r)}>{r.status === 'pending' ? 'Cancel' : 'Step down'}</Button>
+                ) : null}
+              </View>
+            ))}
+            {canManage && roles.length ? <Button size="sm" variant="glass" onPress={openReq}>Request another role</Button> : null}
+          </>
+        ) : null}
+      </Panel>
+
+      {!requests.length && !reqLoadError ? requestsCard : null}
+
+      <FormModal open={reqOpen} onClose={() => setReqOpen(false)} title="Request a role" onSubmit={submitReq} submitLabel="Send request"
+        saving={reqBusy} dirty={reqOpen && JSON.stringify(req) !== reqInitial} error={reqError}>
+        <Field as="select" label="Role" value={req.role} onChangeText={setR('role')}>
+          <option value="cr">Class Representative (one branch and section)</option>
+          <option value="admin">College Admin (whole college)</option>
+        </Field>
+        <Field label="College" value={req.college} onChangeText={setR('college')} error={reqErrors.college} />
+        {req.role === 'cr' ? (
+          <View style={st.row}>
+            {choice('Branch', 'branch', BRANCHES, req, setR, reqErrors)}
+            {choice('Section', 'section', SECTIONS, req, setR, reqErrors)}
+          </View>
+        ) : null}
+        <Field label="Note for the reviewer (optional)" hint="Helps the admin trust your request, for example who elected you."
+          value={req.requestNote} onChangeText={setR('requestNote')} placeholder="Elected CR for CSE-A" />
+      </FormModal>
+
+      <FormModal open={newOpen} onClose={() => setNewOpen(false)} title="New official schedule" onSubmit={createSchedule} submitLabel="Create draft"
+        saving={saving} dirty={newOpen && JSON.stringify({ f: form, g: groups }) !== newInitial} error={formError}>
+        <Text style={[st.meta, muted]}>This creates a draft. Students can't see it until you add your classes and publish.</Text>
+        {duplicate || existingId ? (
+          <Alert type="warning">
+            <View style={st.list}>
+              <Text style={[st.meta, { color: colors.warnFg }]}>
+                This class already has a schedule for that semester
+                {duplicate && !existingId && duplicate.createdByName && !duplicate.mine ? `, created by ${duplicate.createdByName}` : ''}
+                . Open it and add your changes there instead of creating a second one.
+              </Text>
+              <Link to={`/cr-studio/${existingId || idOf(duplicate)}`} onPress={() => setNewOpen(false)}>
+                <Text style={[st.link, { color: hi }]}>Open existing schedule</Text>
+              </Link>
+            </View>
+          </Alert>
+        ) : null}
+        <Field label="College" value={form.college || ''} onChangeText={setF('college')} error={errors.college} />
+        <View style={st.row}>
+          {choice('Academic year', 'academicYear', academicYearOptions(), form, setF, errors)}
+          {choice('Semester', 'semesterLabel', SEMESTERS, form, setF, errors)}
+        </View>
+        <View style={st.row}>
+          {choice('Branch', 'branch', BRANCHES, form, setF, errors)}
+          {choice('Section', 'section', SECTIONS, form, setF, errors)}
+        </View>
+        <View style={st.row}>
+          {half(<Field label="Semester start" type="date" value={form.semesterStart || ''} onChangeText={setStart} error={errors.semesterStart} />)}
+          {half(<Field label="Semester end" type="date" value={form.semesterEnd || ''} onChangeText={setF('semesterEnd')} error={errors.semesterEnd} />)}
+        </View>
+        <Text style={[st.meta, muted]}>Students find your schedule by matching these four values, so they must be the same ones they choose in their setup.</Text>
+        <GroupsEditor groups={groups} setGroups={setGroups} />
+      </FormModal>
+
+      <ActionDialog open={Boolean(dialog)} title={cfg.title} noteLabel={cfg.noteLabel} notePlaceholder={cfg.notePlaceholder}
+        confirmLabel={cfg.confirmLabel} cancelLabel={cfg.cancelLabel} tone={cfg.tone} busy={dialogBusy} error={dialogError}
+        onConfirm={runDialog} onClose={() => setDialog(null)}>
+        {cfg.text}
+      </ActionDialog>
+    </View>
+  );
+};
+
+const st = StyleSheet.create({
+  page: { width: '100%', maxWidth: 720, alignSelf: 'center', paddingHorizontal: 12, paddingVertical: 10, gap: 8 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  flex: { flex: 1, minWidth: 0 },
+  dim: { opacity: 0.4 },
+  card: { padding: 10, gap: 8 },
+  list: { gap: 6 },
+  title: { fontSize: 20, fontWeight: '800', letterSpacing: -0.4, marginLeft: 2 },
+  head: { fontSize: 14, fontWeight: '700' },
+  name: { fontSize: 13.5, fontWeight: '700' },
+  meta: { fontSize: 11.5, lineHeight: 16 },
+  small: { fontSize: 10.5, fontWeight: '600' },
+  link: { fontSize: 12, fontWeight: '700' },
+  italic: { fontStyle: 'italic' },
+  none: { textAlign: 'center', paddingVertical: 16 },
+  iconBtn: { width: 36, height: 36, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  search: { flex: 1, height: 36, borderRadius: 10, paddingHorizontal: 9, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  input: { flex: 1, fontSize: 12.5, paddingVertical: 0 },
+  stats: { flexDirection: 'row', gap: 5 },
+  stat: { flex: 1, borderRadius: 12, paddingVertical: 5, alignItems: 'center' },
+  statVal: { fontSize: 15, fontWeight: '800' },
+  chips: { gap: 6 },
+  chip: { height: 32, paddingHorizontal: 12, borderRadius: 10, justifyContent: 'center' },
+  chipText: { fontSize: 12, fontWeight: '600' },
+  primary: { minHeight: 36, paddingHorizontal: 12, borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
+  item: { borderRadius: 12, padding: 9, gap: 4 },
+  roleRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  sched: { width: '100%', borderRadius: 14, overflow: 'hidden', paddingLeft: 13, paddingRight: 10, paddingVertical: 9, gap: 4 },
+  edge: { position: 'absolute', left: 0, top: 10, bottom: 10, width: 3, borderTopRightRadius: 2, borderBottomRightRadius: 2 },
+  num: { width: 22, height: 22, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+});
+
+export default CRStudio;
